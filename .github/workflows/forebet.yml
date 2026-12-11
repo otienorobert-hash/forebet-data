@@ -1,0 +1,94 @@
+name: forebet
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */6 * * *"      # safety net: also start every 6 hours
+
+permissions:
+  contents: write                # to save progress back to the repository
+  actions: write                 # to start the next run by itself
+
+concurrency:
+  group: forebet                 # never two runs at once
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355         # GitHub's limit is 360
+    steps:
+      - name: Get the latest files
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Already finished?
+        id: chk
+        run: |
+          if [ -f DONE ]; then
+            echo "finished=true" >> "$GITHUB_OUTPUT"
+            echo "All matches are already done."
+          else
+            echo "finished=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        if: steps.chk.outputs.finished != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        if: steps.chk.outputs.finished != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
+          pip install playwright beautifulsoup4 lxml pandas
+          playwright install --with-deps chromium
+
+      - name: Prepare the saver
+        if: steps.chk.outputs.finished != 'true'
+        run: |
+          git config user.name "forebet-bot"
+          git config user.email "forebet-bot@users.noreply.github.com"
+          cat > /tmp/save.sh <<'EOS'
+          cd "$GITHUB_WORKSPACE"
+          git add -A -- . ':(exclude)*.tmp' ':(exclude)__pycache__'
+          git commit -q -m "progress $(date -u +%F_%H:%M)" || exit 0
+          for i in 1 2 3 4 5; do
+            git push -q && exit 0
+            git pull -q --rebase --autostash || true
+            sleep 5
+          done
+          exit 0
+          EOS
+
+      - name: Collect from Forebet
+        if: steps.chk.outputs.finished != 'true'
+        run: |
+          # save progress every 15 minutes while the collector works
+          ( while true; do sleep 900; flock -w 600 /tmp/save.lock bash /tmp/save.sh; done ) &
+          SAVER=$!
+          # xvfb gives the browser a virtual screen, so it runs as a normal visible browser
+          xvfb-run -a python gh_forebet.py --input odds_unmatched.csv --hours 5.3 || true
+          kill $SAVER 2>/dev/null || true
+          python merge.py || true
+          flock -w 600 /tmp/save.lock bash /tmp/save.sh
+
+      - name: Final save (safety)
+        if: always() && steps.chk.outputs.finished != 'true'
+        run: |
+          [ -f /tmp/save.sh ] && flock -w 600 /tmp/save.lock bash /tmp/save.sh || true
+
+      - name: Start the next run if there is more to do
+        if: always() && steps.chk.outputs.finished != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f gh_status.json ] && python3 -c "import json,sys; sys.exit(0 if json.load(open('gh_status.json')).get('continue') else 1)"; then
+            echo "More to collect. Starting the next run."
+            gh workflow run forebet.yml --ref "${{ github.ref_name }}"
+          else
+            echo "Not starting another run now (finished, blocked, or no progress). The 6-hour schedule will try again."
+          fi
